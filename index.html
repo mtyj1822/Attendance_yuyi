@@ -1116,7 +1116,7 @@
     let currentTab = 'attendance';
     let confirmCallback = null;
     let reportZoomMode = 'fit'; // 'fit' = ย่อพอดีจอมือถือแนวตั้งอัตโนมัติ, 'full' = ขนาดจริง 100%
-
+    let hasUnsavedGradeChanges = false;
     // โค้ด Google Apps Script (Code.gs) แบบบันทึกเฉพาะระดับชั้นที่เช็กแล้วผสานรวมกับชั้นอื่นๆ
     const APPS_SCRIPT_TEMPLATE = `function doGet(e) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -1401,6 +1401,7 @@ function jsonRes(obj) {
         rec.statuses[studentId] = status;
       }
       rec.meta.updatedAt = new Date().toISOString();
+      hasUnsavedGradeChanges = true;
       saveAttendanceToStorage();
 
       // อัปเดตเฉพาะการ์ดของนักเรียนคนนั้นและแถบสรุปเพื่อความลื่นไหลบนมือถือ
@@ -1419,6 +1420,7 @@ function jsonRes(obj) {
         teacher3: reportSettings.teacher3 || (rec.meta && rec.meta.teacher3) || '',
         updatedAt: new Date().toISOString()
       };
+      hasUnsavedGradeChanges = false;
       saveAttendanceToStorage();
       renderDateStatusAndHistory();
 
@@ -1463,6 +1465,7 @@ function jsonRes(obj) {
       if (tab === 'report') {
         renderReport();
         requestAnimationFrame(fitReportPreviewToScreen);
+        if (sheetUrl) syncFromSheet(false);
       }
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -1488,6 +1491,7 @@ function jsonRes(obj) {
     function changeCurrentDate(newDate) {
       if (!newDate) return;
       currentDate = newDate;
+      hasUnsavedGradeChanges = false;
       updateDateDisplays();
       if (currentTab === 'attendance') renderAttendancePage();
       if (currentTab === 'report') renderReport();
@@ -1583,6 +1587,7 @@ function jsonRes(obj) {
 
     function selectGrade(gradeKey) {
       currentGrade = gradeKey;
+      hasUnsavedGradeChanges = false;
       renderAttendancePage();
     }
 
@@ -2402,7 +2407,22 @@ function jsonRes(obj) {
         const res = await fetch(`${sheetUrl}?t=${Date.now()}`);
         const data = await res.json();
         if (data && data.ok && data.records) {
+          const localRec = attendanceRecords[currentDate];
+          const localStatuses = localRec ? { ...(localRec.statuses || localRec) } : {};
           attendanceRecords = { ...attendanceRecords, ...data.records };
+
+          if (hasUnsavedGradeChanges && attendanceRecords[currentDate]) {
+            const currentGradeIds = new Set(
+              students.filter(s => s.grade === currentGrade).map(s => String(s.id))
+            );
+            const mergedStatuses = { ...(attendanceRecords[currentDate].statuses || {}) };
+            currentGradeIds.forEach(id => {
+              delete mergedStatuses[id];
+              if (localStatuses[id]) mergedStatuses[id] = localStatuses[id];
+            });
+            attendanceRecords[currentDate].statuses = mergedStatuses;
+          }
+
           saveAttendanceToStorage();
           updateDateDisplays();
           if (currentTab === 'attendance') renderAttendancePage();
