@@ -385,6 +385,13 @@
             <input type="file" id="excel-import-input" accept=".xlsx,.xls,.csv" onchange="handleExcelImport(event)" class="hidden" />
             <button
               type="button"
+              onclick="syncFromSheet(true)"
+              class="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-bold transition"
+            >
+              ดึงรายชื่อจาก Sheet
+            </button>
+            <button
+              type="button"
               onclick="syncStudentsToSheet()"
               class="px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-bold transition"
             >
@@ -1117,42 +1124,90 @@
     let confirmCallback = null;
     let reportZoomMode = 'fit'; // 'fit' = ย่อพอดีจอมือถือแนวตั้งอัตโนมัติ, 'full' = ขนาดจริง 100%
     let hasUnsavedGradeChanges = false;
-    // โค้ด Google Apps Script (Code.gs) แบบบันทึกเฉพาะระดับชั้นที่เช็กแล้วผสานรวมกับชั้นอื่นๆ
+
+    // โค้ด Google Apps Script (Code.gs) แบบบันทึกเฉพาะระดับชั้นที่เช็กแล้วผสานรวมกับชั้นอื่นๆ และดึงรายชื่อนักเรียนจากชีต
     const APPS_SCRIPT_TEMPLATE = `function doGet(e) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var tz = ss.getSpreadsheetTimeZone();
   var attSheet = ss.getSheetByName('Attendance');
-  if (!attSheet) {
-    return jsonRes({ ok: true, records: {} });
-  }
-  var data = attSheet.getDataRange().getValues();
   var records = {};
-  for (var i = 1; i < data.length; i++) {
-    var dateKey = String(data[i][0]).trim();
-    if (!dateKey) continue;
-    try {
-      records[dateKey] = {
-        statuses: JSON.parse(data[i][1] || '{}'),
-        meta: JSON.parse(data[i][2] || '{}')
-      };
-    } catch (err) {}
+
+  if (attSheet) {
+    var data = attSheet.getDataRange().getValues();
+    for (var i = 1; i < data.length; i++) {
+      var dateKey = normalizeDateKey(data[i][0], tz);
+      if (!dateKey) continue;
+      try {
+        var rowStatuses = JSON.parse(data[i][1] || '{}');
+        var rowMeta = JSON.parse(data[i][2] || '{}');
+        if (!records[dateKey]) {
+          records[dateKey] = { statuses: {}, meta: {} };
+        }
+        for (var sid in rowStatuses) {
+          if (Object.prototype.hasOwnProperty.call(rowStatuses, sid)) {
+            records[dateKey].statuses[String(sid)] = rowStatuses[sid];
+          }
+        }
+        records[dateKey].meta = {
+          teacher1: rowMeta.teacher1 || records[dateKey].meta.teacher1 || '',
+          teacher2: rowMeta.teacher2 || records[dateKey].meta.teacher2 || '',
+          teacher3: rowMeta.teacher3 || records[dateKey].meta.teacher3 || '',
+          updatedAt: rowMeta.updatedAt || records[dateKey].meta.updatedAt || ''
+        };
+      } catch (err) {}
+    }
   }
-  return jsonRes({ ok: true, records: records });
+
+  var stuSheet = ss.getSheetByName('Students');
+  var studentsList = [];
+  if (stuSheet) {
+    var stuData = stuSheet.getDataRange().getValues();
+    for (var r = 1; r < stuData.length; r++) {
+      var rawId = String(stuData[r][0] || '').trim();
+      var rawName = String(stuData[r][1] || '').trim().replace(/\\s+/g, ' ');
+      var mappedGrade = normalizeGradeName(stuData[r][2]);
+      if (!rawName || !mappedGrade) continue;
+
+      var rawGender = String(stuData[r][3] || '').trim();
+      var gender = 'M';
+      if (rawGender === 'F' || rawGender === 'หญิง') {
+        gender = 'F';
+      } else if (rawGender === 'M' || rawGender === 'ชาย') {
+        gender = 'M';
+      } else if (rawName.indexOf('เด็กหญิง') === 0 || rawName.indexOf('ด.ญ.') === 0 || rawName.indexOf('นางสาว') === 0) {
+        gender = 'F';
+      }
+
+      var rawStatus = String(stuData[r][4] || '').trim();
+      var status = (rawStatus === 'resigned' || rawStatus === 'ลาออก' || rawStatus === 'จำหน่าย') ? 'resigned' : 'active';
+
+      studentsList.push({
+        id: rawId || ('S' + r),
+        name: rawName,
+        grade: mappedGrade,
+        gender: gender,
+        status: status
+      });
+    }
+  }
+
+  return jsonRes({ ok: true, records: records, students: studentsList });
 }
 
 function doPost(e) {
   try {
     var payload = JSON.parse(e.postData.contents);
     var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var tz = ss.getSpreadsheetTimeZone();
 
     if (payload.action === 'ping') {
       ensureSheets(ss);
       return jsonRes({ ok: true, message: 'Connected' });
     }
 
-    // บันทึกเฉพาะระดับชั้นที่ครูเช็ก แล้วผสานรวมกับระดับชั้นอื่นที่มีอยู่แล้วในวันเดียวกัน
     if (payload.action === 'saveGradeAttendance') {
       var attSheet = ensureSheets(ss).attSheet;
-      var dateKey = String(payload.date || '').trim();
+      var dateKey = normalizeDateKey(payload.date, tz);
       var gradeStudentIds = payload.gradeStudentIds || [];
       var gradeStatuses = payload.gradeStatuses || {};
       var incomingMeta = payload.meta || {};
@@ -1160,19 +1215,34 @@ function doPost(e) {
 
       var data = attSheet.getDataRange().getValues();
       var foundRow = -1;
+      var duplicateRows = [];
       var mergedStatuses = {};
       var mergedMeta = {};
 
       for (var i = 1; i < data.length; i++) {
-        if (String(data[i][0]).trim() === dateKey) {
-          foundRow = i + 1;
-          try { mergedStatuses = JSON.parse(data[i][1] || '{}'); } catch (e1) { mergedStatuses = {}; }
-          try { mergedMeta = JSON.parse(data[i][2] || '{}'); } catch (e2) { mergedMeta = {}; }
-          break;
+        if (normalizeDateKey(data[i][0], tz) === dateKey) {
+          if (foundRow === -1) {
+            foundRow = i + 1;
+          } else {
+            duplicateRows.push(i + 1);
+          }
+          try {
+            var existingStatuses = JSON.parse(data[i][1] || '{}');
+            for (var esid in existingStatuses) {
+              if (Object.prototype.hasOwnProperty.call(existingStatuses, esid)) {
+                mergedStatuses[String(esid)] = existingStatuses[esid];
+              }
+            }
+          } catch (e1) {}
+          try {
+            var existingMeta = JSON.parse(data[i][2] || '{}');
+            mergedMeta.teacher1 = existingMeta.teacher1 || mergedMeta.teacher1 || '';
+            mergedMeta.teacher2 = existingMeta.teacher2 || mergedMeta.teacher2 || '';
+            mergedMeta.teacher3 = existingMeta.teacher3 || mergedMeta.teacher3 || '';
+          } catch (e2) {}
         }
       }
 
-      // ลบสถานะเดิมเฉพาะนักเรียนในชั้นที่บันทึกใหม่ แล้วผสานสถานะล่าสุดเข้าไป (ไม่กระทบชั้นอื่น)
       for (var j = 0; j < gradeStudentIds.length; j++) {
         delete mergedStatuses[String(gradeStudentIds[j])];
       }
@@ -1182,7 +1252,6 @@ function doPost(e) {
         }
       }
 
-      // ผสานข้อมูลครูเวร (ไม่เขียนทับชื่อครูเวรที่คนอื่นกรอกไว้หากเครื่องนี้ไม่ได้กรอก)
       mergedMeta.teacher1 = incomingMeta.teacher1 ? incomingMeta.teacher1 : (mergedMeta.teacher1 || '');
       mergedMeta.teacher2 = incomingMeta.teacher2 ? incomingMeta.teacher2 : (mergedMeta.teacher2 || '');
       mergedMeta.teacher3 = incomingMeta.teacher3 ? incomingMeta.teacher3 : (mergedMeta.teacher3 || '');
@@ -1206,9 +1275,16 @@ function doPost(e) {
       ];
 
       if (foundRow > 0) {
-        attSheet.getRange(foundRow, 1, 1, rowValues.length).setValues([rowValues]);
+        var targetRange = attSheet.getRange(foundRow, 1, 1, rowValues.length);
+        attSheet.getRange(foundRow, 1).setNumberFormat('@');
+        targetRange.setValues([rowValues]);
+        for (var d = duplicateRows.length - 1; d >= 0; d--) {
+          attSheet.deleteRow(duplicateRows[d]);
+        }
       } else {
         attSheet.appendRow(rowValues);
+        var lastRow = attSheet.getLastRow();
+        attSheet.getRange(lastRow, 1).setNumberFormat('@').setValue(dateKey);
       }
 
       return jsonRes({
@@ -1227,8 +1303,9 @@ function doPost(e) {
       var list = payload.students || [];
       if (list.length > 0) {
         var rows = list.map(function(s) {
-          return [s.id, s.name, s.grade, s.gender === 'M' ? 'ชาย' : 'หญิง', s.status === 'active' ? 'กำลังศึกษา' : 'ลาออก'];
+          return [String(s.id), s.name, s.grade, s.gender === 'M' ? 'ชาย' : 'หญิง', s.status === 'active' ? 'กำลังศึกษา' : 'ลาออก'];
         });
+        stuSheet.getRange(2, 1, rows.length, 1).setNumberFormat('@');
         stuSheet.getRange(2, 1, rows.length, 5).setValues(rows);
       }
       return jsonRes({ ok: true });
@@ -1245,6 +1322,7 @@ function ensureSheets(ss) {
   if (!attSheet) {
     attSheet = ss.insertSheet('Attendance');
     attSheet.appendRow(['วันที่ (YYYY-MM-DD)', 'ข้อมูลสถานะ (JSON)', 'ข้อมูลครูเวร (JSON)', 'ทั้งหมด', 'มาเรียน', 'ไม่มาเรียน', 'อัปเดตล่าสุด']);
+    attSheet.getRange('A:A').setNumberFormat('@');
   }
   var stuSheet = ss.getSheetByName('Students');
   if (!stuSheet) {
@@ -1252,6 +1330,52 @@ function ensureSheets(ss) {
     stuSheet.appendRow(['เลขประจำตัว', 'ชื่อ-นามสกุล', 'ระดับชั้น', 'เพศ', 'สถานะ']);
   }
   return { attSheet: attSheet, stuSheet: stuSheet };
+}
+
+function normalizeDateKey(val, tz) {
+  if (!val) return '';
+  if (val instanceof Date || Object.prototype.toString.call(val) === '[object Date]') {
+    return Utilities.formatDate(val, tz, 'yyyy-MM-dd');
+  }
+  var str = String(val).trim();
+  var isoMatch = str.match(/^(\\d{4}-\\d{2}-\\d{2})/);
+  if (isoMatch) return isoMatch[1];
+  var parsed = new Date(str);
+  if (!isNaN(parsed.getTime()) && str.length > 10) {
+    return Utilities.formatDate(parsed, tz, 'yyyy-MM-dd');
+  }
+  return str;
+}
+
+function normalizeGradeName(rawGrade) {
+  var g = String(rawGrade || '').trim().replace(/\\s+/g, '');
+  var map = {
+    'อนุบาล2': 'อนุบาลปีที่ 2',
+    'อนุบาลปีที่2': 'อนุบาลปีที่ 2',
+    'อ.2': 'อนุบาลปีที่ 2',
+    'อนุบาล3': 'อนุบาลปีที่ 3',
+    'อนุบาลปีที่3': 'อนุบาลปีที่ 3',
+    'อ.3': 'อนุบาลปีที่ 3',
+    'ประถม1': 'ประถมศึกษาปีที่ 1',
+    'ประถมศึกษาปีที่1': 'ประถมศึกษาปีที่ 1',
+    'ป.1': 'ประถมศึกษาปีที่ 1',
+    'ประถม2': 'ประถมศึกษาปีที่ 2',
+    'ประถมศึกษาปีที่2': 'ประถมศึกษาปีที่ 2',
+    'ป.2': 'ประถมศึกษาปีที่ 2',
+    'ประถม3': 'ประถมศึกษาปีที่ 3',
+    'ประถมศึกษาปีที่3': 'ประถมศึกษาปีที่ 3',
+    'ป.3': 'ประถมศึกษาปีที่ 3',
+    'ประถม4': 'ประถมศึกษาปีที่ 4',
+    'ประถมศึกษาปีที่4': 'ประถมศึกษาปีที่ 4',
+    'ป.4': 'ประถมศึกษาปีที่ 4',
+    'ประถม5': 'ประถมศึกษาปีที่ 5',
+    'ประถมศึกษาปีที่5': 'ประถมศึกษาปีที่ 5',
+    'ป.5': 'ประถมศึกษาปีที่ 5',
+    'ประถม6': 'ประถมศึกษาปีที่ 6',
+    'ประถมศึกษาปีที่6': 'ประถมศึกษาปีที่ 6',
+    'ป.6': 'ประถมศึกษาปีที่ 6'
+  };
+  return map[g] || '';
 }
 
 function jsonRes(obj) {
@@ -2406,29 +2530,44 @@ function jsonRes(obj) {
       try {
         const res = await fetch(`${sheetUrl}?t=${Date.now()}`);
         const data = await res.json();
-        if (data && data.ok && data.records) {
-          const localRec = attendanceRecords[currentDate];
-          const localStatuses = localRec ? { ...(localRec.statuses || localRec) } : {};
-          attendanceRecords = { ...attendanceRecords, ...data.records };
-
-          if (hasUnsavedGradeChanges && attendanceRecords[currentDate]) {
-            const currentGradeIds = new Set(
-              students.filter(s => s.grade === currentGrade).map(s => String(s.id))
-            );
-            const mergedStatuses = { ...(attendanceRecords[currentDate].statuses || {}) };
-            currentGradeIds.forEach(id => {
-              delete mergedStatuses[id];
-              if (localStatuses[id]) mergedStatuses[id] = localStatuses[id];
-            });
-            attendanceRecords[currentDate].statuses = mergedStatuses;
+        if (data && data.ok) {
+          // หากใน Google Sheets แท็บ Students มีรายชื่อนักเรียน ให้ดึงมาอัปเดตในเครื่องทันที
+          if (Array.isArray(data.students) && data.students.length > 0) {
+            students = data.students;
+            saveStudentsToStorage();
           }
 
-          saveAttendanceToStorage();
+          if (data.records) {
+            const localRec = attendanceRecords[currentDate];
+            const localStatuses = localRec ? { ...(localRec.statuses || localRec) } : {};
+            attendanceRecords = { ...attendanceRecords, ...data.records };
+
+            if (hasUnsavedGradeChanges && attendanceRecords[currentDate]) {
+              const currentGradeIds = new Set(
+                students.filter(s => s.grade === currentGrade).map(s => String(s.id))
+              );
+              const mergedStatuses = { ...(attendanceRecords[currentDate].statuses || {}) };
+              currentGradeIds.forEach(id => {
+                delete mergedStatuses[id];
+                if (localStatuses[id]) mergedStatuses[id] = localStatuses[id];
+              });
+              attendanceRecords[currentDate].statuses = mergedStatuses;
+            }
+
+            saveAttendanceToStorage();
+          }
+
           updateDateDisplays();
           if (currentTab === 'attendance') renderAttendancePage();
+          if (currentTab === 'students') renderStudentsList();
           if (currentTab === 'report') renderReport();
           updateCloudBadge('connected');
-          if (notifyUser) showToast('ดึงข้อมูลย้อนหลังจาก Google Sheets เรียบร้อย');
+          if (notifyUser) {
+            const stuInfo = (Array.isArray(data.students) && data.students.length > 0)
+              ? `และรายชื่อนักเรียน ${data.students.length} คน `
+              : '';
+            showToast(`ดึงข้อมูล${stuInfo}จาก Google Sheets เรียบร้อย`);
+          }
         } else {
           updateCloudBadge('error');
         }
